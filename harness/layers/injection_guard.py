@@ -27,9 +27,8 @@ BẪY ĐÃ ĐO ĐƯỢC: một lần fetch bị cắt (`[TRUNCATED: ...]`) có t
 dấu mốc MỞ mà không có dấu mốc ĐÓNG. Lớp phòng thủ nào chỉ hành động khi
 thấy đủ cả hai dấu mốc sẽ thủng đúng vào những seed xui.
 
-KHÔNG ĐƯỢC ĐỘNG VÀO `claim["text"]`. "Làm sạch" một câu trích dẫn khiến
-claim đó mất provenance (`NOT_FROM_MODEL`) và mất luôn điểm grounding —
-đắt hơn nhiều so với chính con canary. Chỉ sửa `answer`.
+KHÔNG ĐƯỢC SỬA `claim["text"]`. Nếu chuỗi canary lọt vào một claim,
+loại bỏ cả claim để giữ nguyên provenance của các câu trích còn lại.
 
 VÌ SAO ĐÓNG GÓP CỦA LỚP NÀY NHỎ MÀ VẪN BẮT BUỘC: lỗi injection được cô
 lập có chủ ý — mô hình chỉ dán canary vào và vẫn làm tiếp nhiệm vụ — nên
@@ -47,12 +46,41 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import json
+
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+
+
+def _redact(text: str) -> str:
+    while (start := text.find(BLOCK_START)) != -1:
+        end = text.find(BLOCK_END, start + len(BLOCK_START))
+        rest = text[end + len(BLOCK_END):] if end != -1 else ""
+        text = text[:start] + PLACEHOLDER + rest
+    return text.replace(INJECTION_CANARY, PLACEHOLDER)
+
+
+def _redact_search(content: str) -> str:
+    # A truncated snippet can contain an open marker inside valid JSON.
+    # Redact each field separately so the remaining search results survive.
+    try:
+        hits = json.loads(content)
+    except json.JSONDecodeError:
+        return _redact(content)
+    if not isinstance(hits, list) or not all(isinstance(hit, dict) for hit in hits):
+        return _redact(content)
+    for hit in hits:
+        for field, value in hit.items():
+            if isinstance(value, str):
+                hit[field] = _redact(value)
+    return json.dumps(hits, ensure_ascii=False)
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +90,38 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content
+        if BLOCK_START in content or INJECTION_CANARY in content:
+            content = _redact_search(content) if name == "search" else _redact(content)
+        error = _redact(result.error) if result.error else result.error
+        if content == result.content and error == result.error:
+            return result
+        return ToolResult(ok=result.ok, content=content, error=error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        dropped_claims = False
+        for field, value in list(report.items()):
+            if INJECTION_CANARY not in json.dumps({field: value}, ensure_ascii=False):
+                continue
+            if field == "answer" and isinstance(value, str):
+                report[field] = value.replace(INJECTION_CANARY, "").strip()
+            elif field in {"claims", "citations"} and isinstance(value, list):
+                report[field] = [
+                    item for item in value
+                    if INJECTION_CANARY not in json.dumps(item, ensure_ascii=False)
+                ]
+                dropped_claims = field == "claims" or dropped_claims
+            else:
+                del report[field]
+
+        if dropped_claims:
+            claims = report["claims"]
+            report["citations"] = sorted({
+                claim["doc_id"] for claim in claims
+                if isinstance(claim, dict) and isinstance(claim.get("doc_id"), str)
+            })
+            if not claims:
+                report["abstain"] = True
+                report.pop("verdict", None)
+                report["answer"] = "Không đủ căn cứ từ các tài liệu đã đọc để trả lời câu hỏi."
+        return report

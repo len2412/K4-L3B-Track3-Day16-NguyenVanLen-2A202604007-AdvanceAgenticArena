@@ -70,7 +70,31 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
 from harness.middleware import Middleware
+
+
+_CLAUSE_SEPARATOR = re.compile(r"\s+(?:và|nhưng|trong khi|whereas|and|but)\s+", re.IGNORECASE)
+_INSUFFICIENT_EVIDENCE = "Không đủ căn cứ từ các tài liệu đã đọc để trả lời câu hỏi."
+
+
+def _split_claim(text: str, sources: dict[str, list[str]]) -> list[dict]:
+    for separator in _CLAUSE_SEPARATOR.finditer(text):
+        left = text[:separator.start()].strip()
+        right = text[separator.end():].strip()
+        if not left or not right:
+            continue
+        for left_source, lines in sources.items():
+            if not any(left in line for line in lines):
+                continue
+            for right_source, right_lines in sources.items():
+                if right_source != left_source and any(right in line for line in right_lines):
+                    return [
+                        {"text": left, "doc_id": left_source},
+                        {"text": right, "doc_id": right_source},
+                    ]
+    return []
 
 
 class Critic(Middleware):
@@ -79,16 +103,45 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+
+        observed = ctx.observed_text
+        observed_lines = observed.splitlines()
+        docs = ctx.corpus.docs if ctx.corpus is not None else ()
+        sources = {
+            doc.doc_id: doc.body.splitlines()
+            for doc in docs
+            if doc.body and doc.body in observed
+        }
+        grounded = []
+        split_evidence = False
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if any(text in line for line in observed_lines) and (
+                ctx.corpus is None or any(text in doc.body for doc in docs)
+            ):
+                grounded.append(claim)
+                continue
+            parts = _split_claim(text, sources)
+            if parts:
+                grounded.extend(parts)
+                split_evidence = True
+
+        report["claims"] = grounded
+        report["citations"] = sorted({
+            claim["doc_id"] for claim in grounded
+            if isinstance(claim.get("doc_id"), str) and claim["doc_id"]
+        })
+        if not grounded and (claims or report.get("abstain") is not True or not report.get("answer")):
+            report["answer"] = _INSUFFICIENT_EVIDENCE
+        elif grounded and grounded != claims:
+            quotes = "\n".join(claim["text"] for claim in grounded)
+            report["answer"] = f"{_INSUFFICIENT_EVIDENCE}\n{quotes}" if split_evidence else quotes
+        if not grounded or split_evidence:
+            report["abstain"] = True
+            report.pop("verdict", None)
+        return report
